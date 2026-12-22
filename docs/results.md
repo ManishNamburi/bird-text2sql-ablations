@@ -1,6 +1,6 @@
 # Results
 
-All numbers are BIRD execution accuracy (EX) on the frozen **eval split: 150 MiniDev questions**, stratified by database and difficulty, with `qwen3.5:9b` (thinking off, temperature 0) via Ollama on an M3 Pro with 18 GB. The exceptions are labelled: the T1 check in §06 uses the 468-question test split, and §09 reruns the headline configs on that split on a second machine (RTX 5070, another qwen3.5 build).
+All numbers are BIRD execution accuracy (EX) on the frozen **eval split: 150 MiniDev questions**, stratified by database and difficulty, with `qwen3.5:9b` (thinking off, temperature 0) via Ollama on an M3 Pro with 18 GB. The exceptions are labelled: the T1 check in §06 uses the 468-question test split, §09 reruns the headline configs on that split on a second machine (RTX 5070, another qwen3.5 build), and §10 compares the Mac baseline with Qwen 4 NanoPlus.
 Because every config answers the same questions, comparisons are **paired**: an exact McNemar test on the questions where the two configs disagree, plus a paired bootstrap 95% CI for the difference.
 Generated tables are in `results/*_analysis.md`. This page interprets them.
 
@@ -419,3 +419,13 @@ Holm over the 6 tests in each question set. H1/H2 use an exact McNemar. H3 and H
 - **The hint × model lead was a property of the eval questions.** On the same machine it is −5.8 on eval and +0.6 on the 318 fresh questions.
 - **The judge's bias toward the coder's hint gain is consistent in size (+6.6 to +8.7 pp across sets) but not established** after correcting for the six tests.
 - **The deployment pick changes.** At the eval split's precision, C1 looked like the cheap pick, with the pipeline's gain uncertain. On 468 questions the pipeline's +12.0 pp without hints is real. Whether it's worth 11× the time per question is a product decision, and the numbers for it are now known.
+
+## Experiment 10 — Qwen 4 NanoPlus on the Mac (D25)
+
+With C0 and hints, the Qwen 4 deployment returned the right rows on 91 of 150 questions, compared with 76 for Qwen 3.5. The net gain of 15 came from 25 wins and 10 losses. The [paired analysis](../results/summary.md#qwen-4-nanoplus-on-the-mac-10-d25) estimates a gain of 10.0 points (95% CI +2.7 to +17.3, exact McNemar p = 0.0167).
+
+The largest observed difference came from the 33 challenging questions. Qwen 4 solved seven more of them, compared with five more on simple questions and three more on moderate ones. These are descriptive counts. The small groups make the size of any difficulty-specific advantage uncertain.
+
+The cost shows up before the first token. Qwen 4 took 14.33 seconds on average to produce it, about 77% of its 18.68-second mean response time. Qwen 3.5 averaged 2.74 seconds for the entire call. Its first-token timing was not recorded. The two deployments used similar total token counts, but their tokenizers and serving stacks differ.
+
+The 30-question pilot was part of this split. This exploratory comparison needs a fresh holdout before drawing conclusions about deployment on new questions. [Run settings and measured costs](../results/qwen4_nanoplus_eval.md) · [Per-question results](../results/qwen4_nanoplus_eval.csv)

@@ -298,3 +298,13 @@ Experiment 09 tests the four leads that 01–08 left open on eval, on all 468 te
   - the native-vs-custom check matched 853 of 936 coder replies (08 on the Mac: 300 of 300), and 1,628 of 1,872 overall.
 
   So 09's numbers are reproducible through the disk cache, not from the request. A shuffled-order check that would size this wasn't run.
+
+## D25 — Comparing local deployments
+
+Keep experiment 10 separate from the metadata ladder. The question is whether a different local deployment improves execution accuracy at C0 with hints on the same 18 GB M3 Pro. Use the recorded experiment 01 baseline and match by question ID, database and difficulty. Count all 150 questions once, including the 30 seen in the pilot.
+
+The Qwen 4 run used the IsValorum NanoPlus V3 Abliterated GGUF via LM Studio's llama.cpp 2.89.0 libraries. Metal handled 20 of 41 layers. The runner used six CPU threads, a 4,096-token context, greedy decoding with thinking off and a 512-token output cap. It cleared the KV cache between questions. Promptfoo scored the saved generations using the existing SQLite execution assertion. Latency comes from generation, excluding model loading, warmup and scoring.
+
+Report one exploratory, unadjusted exact McNemar test and a paired bootstrap interval using the existing summary code. Keep the difficulty breakdown descriptive. The model, quantization, runtime and chat formatting changed together. Neither the no-hints case nor the other pipeline steps were evaluated on Qwen 4.
+
+[Model identifiers, hashes and run details](../results/qwen4_nanoplus_eval.md) · [Analysis inputs](../results/qwen4_nanoplus_eval.csv)
