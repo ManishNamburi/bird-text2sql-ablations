@@ -1,4 +1,4 @@
-"""Rebuild the three README animations from the frozen eval CSVs, without inference."""
+"""Rebuild the README animations from the recorded experiments, without inference."""
 import json
 from bisect import bisect_right
 from functools import lru_cache
@@ -166,6 +166,95 @@ def latency(old, new):
         yield frame, {10: 1600, 20: 1100, 40: 1300, 100: 2800}.get(t, 70)
 
 
+def walkthrough(results):
+    """C7, question 1464. Stage details transcribed from the local experiment 05 trace."""
+    row = results[(results.question_id == 1464) & (results.config == "C7")].squeeze()
+    assert row.db_id == "student_club" and row.llm_calls == 5 + 3 + 3 and row.ex == 1
+    stages = [
+        ("Question", "Who received funds on September 9, 2019?",
+         "Return each student’s full name and the amount received."),
+        ("Retrieve", "Find columns by meaning and stored values",
+         "member   →   first_name, last_name       income   →   date_received, amount"),
+        ("5 drafts", "Link six columns across two tables",
+         "All five drafts join   income.link_to_member   =   member.member_id"),
+        ("3 queries", "Generate three candidates",
+         "All three combine first_name and last_name into one field."),
+        ("3 fixes", "Split the name into two columns",
+         "The SQL check flags concatenation. Each candidate gets one revision."),
+        ("Vote", "All three queries return the same two payments",
+         "The voter selects the first query. Its rows match the reference."),
+    ]
+    xs = [96, 277, 460, 646, 834, 1024]
+    # Each branch represents a real draft, candidate or correction in this trace.
+    levels = [[207], [207], [137, 172, 207, 242, 277], [152, 207, 262], [152, 207, 262], [207]]
+    def connector(i, a, b):
+        # All five drafts contribute to one schema before the three final queries.
+        points = []
+        for step in range(41):
+            t = step / 40
+            start, end, u = a, b, t
+            if i == 3:
+                if t <= 0.5:
+                    end, u = 207, 2*t
+                else:
+                    start, u = 207, 2*t-1
+            x = xs[i-1] + (xs[i]-xs[i-1])*t
+            y = start + (end-start)*u*u*(3-2*u)
+            points.append((round(x), round(y)))
+        return points
+
+    for active, (_, headline, detail) in enumerate(stages):
+        frame, d = canvas(518, "QWEN 3.5 9B    /    M3 PRO    /    QUESTION 1464",
+                          "From question to SQL")
+        label(d, 1080, 38, "C7    /    NO HINTS", 20, DIM, True, "rm")
+        label(d, 1080, 91, f"{row.llm_calls:.0f} calls    ·    {row.latency_ms/1000:.1f} s",
+              25, GOLD, True, "rm")
+        paths = []
+        for i in range(1, len(xs)):
+            left, right = levels[i-1], levels[i]
+            for j in range(max(len(left), len(right))):
+                points = connector(i, left[j % len(left)], right[j % len(right)])
+                d.line(points, "#398779" if i <= active else TRACK, 3)
+                if i == active + 1:
+                    paths.append(points)
+        for i, (x, ys) in enumerate(zip(xs, levels)):
+            ink = GOLD if i == active else MINT if i < active else DIM
+            for y in ys:
+                if i == 2:
+                    d.rounded_rectangle((x-27, y-13, x+27, y+13), 5, BG, ink, 2)
+                    d.line((x-17, y-3, x+16, y-3), ink, 2)
+                    d.line((x-17, y+4, x+4, y+4), ink, 2)
+                elif i in (3, 4):
+                    d.rounded_rectangle((x-38, y-20, x+38, y+20), 9, BG, ink, 2)
+                    if i == 3:
+                        label(d, x, y, "SQL", 21, ink, True, "mm")
+                    else:
+                        d.line([(x-11, y), (x-3, y+8), (x+12, y-8)], ink, 4)
+                else:
+                    d.rounded_rectangle((x-44, y-39, x+44, y+39), 14, BG, ink, 3)
+                    if i == 1:
+                        d.rectangle((x-23, y-19, x+23, y+19), outline=ink, width=2)
+                        for dy in (-7, 6):
+                            d.line((x-23, y+dy, x+23, y+dy), ink, 2)
+                        d.line((x-7, y-19, x-7, y+19), ink, 2)
+                    else:
+                        label(d, x, y, "?" if i == 0 else "3/3", 35 if i == 0 else 27, ink, True, "mm")
+            label(d, x, 322, stages[i][0], 23, ink, True, "mm")
+        d.line((40, 359, 1080, 359), TRACK, 2)
+        label(d, 40, 400, f"0{active+1}", 29, GOLD, True)
+        label(d, 106, 400, headline, 29, FG, True)
+        label(d, 40, 460, detail, 24, BLUE)
+        yield frame, 2500 if active == 5 else 2140
+        if paths:
+            for step in range(10, 31, 2):
+                pulse = frame.copy()
+                pen = ImageDraw.Draw(pulse)
+                for path in paths:
+                    x, y = path[step]
+                    pen.ellipse((x-5, y-5, x+5, y+5), MINT)
+                yield pulse, 40
+
+
 def main():
     ids = sorted(json.loads((ROOT / "data/subset_ids.json").read_text())["eval"])
     assert len(set(ids)) == len(ids) == 150
@@ -181,6 +270,7 @@ def main():
     assert new[["db_id", "difficulty"]].equals(old[["db_id", "difficulty"]])
     for data in (old, new):
         assert data.latency_ms.between(0, 50000).all(), "Extend the latency axis"
+    save("question-to-sql", walkthrough(results))
     save("paired-answers", paired(old, new))
     save("pipeline-steps", pipeline(configs))
     save("query-latency", latency(old, new))

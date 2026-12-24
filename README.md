@@ -1,265 +1,230 @@
-# Automatic metadata for text-to-SQL, ablated on a local 9B model
+# Text-to-SQL on local LLMs with promptfoo
 
-![On 150 BIRD questions with schema and hints, both deployments answered 66 correctly. Only Qwen 4 answered 25 correctly, only Qwen 3.5 answered 10 correctly, and both missed 49.](docs/figures/paired-answers.gif)
+**When is it worth making several model calls to write one SQL query?** I built a Python evaluation harness with [promptfoo](https://www.promptfoo.dev/) that runs generated SQL against SQLite and tracks correct answers, tokens and latency for each pipeline step.
 
-On the same M3 Pro, **[Qwen 4 NanoPlus](#qwen-4-nanoplus-on-the-same-mac)** answered 91 of 150 questions correctly with schema and hints, up from 76 for Qwen 3.5. Mean response time rose from **2.74 to 18.68 seconds**. Both the model and runtime changed.
+On **318 held-out BIRD MiniDev questions**, the full pipeline answered **47 more questions correctly** than a single call with column descriptions. It took **11.2× as long** on average. Both runs used Qwen 3.5 9B on the same RTX 5070, without benchmark hints.
 
-AT&T's paper [*Automatic Metadata Extraction for Text-to-SQL*](https://arxiv.org/abs/2505.19988) (Shkapenyuk, Srivastava, Johnson, Ghane, 2025) reached #1 on the BIRD leaderboard with GPT-4o. Its pipeline:
-- describes every column automatically, from database profiling;
-- narrows the schema with a schema-linking step that writes SQL to find the relevant columns;
-- adds few-shot examples, several candidate queries, SQL sanity checks and a vote.
+| Approach | Correct | Execution accuracy (95% CI) | Mean time | Mean input / output tokens |
+|---|---:|---:|---:|---:|
+| One call with column descriptions (C1) | 101/318 | 31.8% (26.9–37.1) | 0.84 s | 1,892 / 64 |
+| Full pipeline (C7) | 148/318 | 46.5% (41.1–52.0) | 9.43 s | 20,167 / 599 |
 
-The paper reports the profiling and linking steps together. It doesn't isolate the few-shot examples, the voting or the checks.
+The pipeline fixed 61 mistakes and introduced 14. Accuracy rose by **14.8 percentage points** (paired 95% CI +9.7 to +20.1, Holm-adjusted McNemar p < 0.001). [Pre-registered test](https://github.com/ManishNamburi/bird-text2sql-ablations/blob/main/results/summary.md#test-split-replication-on-the-rtx-5070-desktop-09-d24) · [Raw measurements](https://github.com/ManishNamburi/bird-text2sql-ablations/blob/main/results/per_question_5070.csv)
 
-This project rebuilds that pipeline and runs it on **`qwen3.5:9b` locally (MacBook Pro M3 Pro, 18 GB)**. It uses [promptfoo](https://www.promptfoo.dev/) to measure, one change at a time:
-- what each step adds;
-- what it costs in tokens and seconds;
-- whether the gain is real or noise.
+[Pipeline walkthrough](#how-the-pipeline-generates-sql) · [Experiment results](results/summary.md) · [Example trace](#a-unanimous-vote-that-failed) · [Evaluation design](#how-the-evaluation-works) · [Reproduce the results](#reproduce-the-results)
 
-The headline configs are then repeated on **`qwen2.5-coder:7b`** to see whether the gains depend on the model. Another experiment uses promptfoo's own features (native provider, built-in assertions, an LLM judge, a pass-rate gate) and measures each one against execution. Experiment 09 re-runs the headline configs on both models on **all 468 test questions, on a second machine** (Windows, RTX 5070), to test the leads left open on eval, with the hypotheses pre-registered.
+## How the pipeline generates SQL
 
-The primary metric is execution accuracy (EX) on 150 BIRD MiniDev questions. Sections using the 468-question test split are marked separately.
+![Question 1464 on the M3 Pro. Five SQL drafts identify six columns. Three candidate queries each receive one correction, then agree on the same two payments. The run took 11 model calls and 51.7 seconds.](docs/figures/question-to-sql.gif)
 
-## Results
+The animation follows [one student club question](#a-unanimous-vote-that-failed) through the full pipeline on an M3 Pro MacBook. All three queries found the right payments, but each needed a correction to return the names in the expected format.
 
-### Qwen 3.5 9B pipeline ablations
+I adapted AT&T’s [Automatic Metadata Extraction for Text-to-SQL](https://arxiv.org/abs/2505.19988) for local models. I started with table definitions, then added column descriptions, automatically generated profiles, column selection, voting and SQL checks one at a time. I tested few-shot examples separately.
 
-![Without hints, the Qwen 3.5 pipeline went from 36 to 62 correct answers out of 150. Mean time rose from 2.9 to 50.9 seconds per question.](docs/figures/pipeline-steps.gif)
+The [Python pipeline](src/birdeval/pipeline.py) separates work that can run once per database from work that repeats for every question. Reported latency includes generation calls and, where applicable, candidate execution for voting. It excludes offline profiling, index construction, retrieval and final scoring.
 
-The totals hide how often individual answers changed. Adding column profiles (C3) fixed 20 errors from C1, but 17 previously correct answers became wrong. The net gain was three. [See the static chart with and without hints](docs/figures/ladder.png).
+### Offline preparation
 
-| Step | What changes | EX, no hints | EX, with hints | Prompt tokens/q | s/q | Paper (GPT-4o), no hints / hints |
-|---|---|---|---|---|---|---|
-| C0 | DDL only | 24.0 (18–31) | 50.7 (43–59) | 824 | 2.9 | 49.8 / — |
-| C1 | + BIRD column descriptions | 32.7 (26–41) | 51.3 (43–59) | 1,910 | 3.1 | 59.6 / 72.0 |
-| C3 | + LLM profiling summaries | 34.7 (28–43) | 53.3 (45–61) | 8,112 | 5.4 | 63.2 / 73.0 |
-| C4 | + schema linking | 39.3 (32–47) | 56.7 (49–64) | 18,387 | 40.8 | 63.2 / 73.0 |
-| C6 | + 3 candidates, majority vote | 40.0 (33–48) | 58.7 (51–66) | 20,252 | 49.7 | not isolated |
-| C7 | + SQL sanity checks | **41.3** (34–49) | **59.3** (51–67) | 20,523 | 50.9 | not isolated |
-| *Oracle* | *gold SQL's columns only (upper bound)* | *53.3* (45–61) | *61.3* (53–69) | *748* | *4.0* | *69.0 / 77.4* |
+The [profiler](src/birdeval/profiling.py) measures null counts, cardinality, common values and SQLite storage classes. It also samples up to 10,000 distinct values per column to detect formats. A date stored as `201306` calls for a different filter than one stored as `2013-06-01`. Qwen 3.5 turns these profiles into short and long column descriptions.
 
-*EX = BIRD execution accuracy (%), with Wilson 95% CIs. "With hints" adds BIRD's per-question evidence, which real users don't write, so the no-hints column is the realistic one. Deltas, paired CIs, a Holm-adjusted McNemar matrix, the trimming table, all 34 qwen3.5 configs, the qwen2.5-coder rerun, the promptfoo-native experiment and the test-split replication are in [results/summary.md](results/summary.md). The full write-up of each experiment is in [docs/results.md](docs/results.md).*
+I built two indexes because a question can identify a column by its meaning or by a value it contains.
 
-### What I found
+- **Semantic search.** I [embedded each column](src/birdeval/embed.py) with its long description using `nomic-embed-text`. The linker retrieves the 15 closest columns by cosine similarity. With at most a few hundred columns per database, an exact NumPy matrix-vector product keeps retrieval simple.
+- **Value search.** [MinHash LSH](src/birdeval/valueindex.py) finds candidate matches for phrases in the question using character trigrams. The linker recomputes exact Jaccard similarity and keeps matches at or above 0.85. This can surface a field even when the question never mentions its name.
 
-1. **The paper's shape reproduces on a 9B model; its level doesn't.** In both, metadata helps, profiling matches or beats the expert descriptions, linking adds a little, and perfect linking adds a lot. The 9B model sits 16–29 points below GPT-4o at every step.
-2. **Automatic metadata can stand in for expert metadata.** LLM profiling summaries, written without seeing BIRD's descriptions, score the same as those descriptions (34.0 vs 32.7, n.s.). That's the paper's central claim, and it holds here.
-3. **Without hints, the full pipeline beats bare DDL by 17 points (p = 0.001 after Holm).** But no single step is significant after the Holm correction; C0 → C1 comes closest (+8.7 pp, raw p = 0.015). C7 vs C1 is +8.7 pp (Holm-adjusted p = 0.35). **On the 468-question test split (experiment 09) that lead holds:** C7 beats C1 by +14.8 pp without hints and +11.0 with them on the 318 questions outside eval (both Holm p < 0.001). The full pipeline is better than a single call with good descriptions, at **11–16× the time**.
-4. **The real lever is linking recall.** Feeding the model only the gold SQL's columns gives 53.3% at 748 tokens, beating every deployable config at 4% of C7's tokens. C4's linker drops a needed column on 67 of 150 questions. C7 scores 21% on those, against 58% when every needed column survives.
-5. **Few-shot, voting and SQL checks add almost nothing for this model.**
-   - **Few-shot:** zero net gain, and −17 pp when the examples are framed so that the model copies them.
-   - **Voting:** +0.7 pp, though it removes nearly all invalid SQL.
-   - **SQL checks:** +1.3 pp, all from one check (string concatenation).
-6. **Hints dominate everything.** They add +17 to +27 pp at every step of the ladder, more than all the techniques combined. The oracle gains only +8, because much of what a hint supplies is which columns to use. The [error analysis](docs/error_analysis.md) shows why: about 8 of 20 sampled failures are questions that only mean what the gold SQL says once you've read the hint, or where the gold SQL itself is wrong.
-7. **What profiling contributes is its example values, and trimming them costs accuracy.** I trimmed one section at a time from C3 (T1–T4, [results §06](docs/results.md#experiment-06--prompt-trimming-t1t4-research-question-4)).
-   - **Masking the quoted values in the profile summaries** costs −10.7 pp with hints (Holm p = 0.012). The model then guesses literal formats (`'north Bohemia'` for `'North Bohemia'`).
-   - **Short summaries instead of long ones** save 44% of the prompt and looked free on eval (+0.7 / −2.0). On the 468-question test split they cost −4.5 pp without hints (Holm p = 0.025) and −1.3 with hints. About half the short summaries drop the values that long ones quote, so it's the same mechanism.
-8. **A 7B code model gives the same picture** ([results §07](docs/results.md#experiment-07--the-same-pipeline-on-qwen25-coder7b-d1-d22)). On `qwen2.5-coder:7b`, no config differs significantly from qwen3.5:9b (14 tests, all Holm p ≥ 0.57).
-   - **The ladder's shape replicates:** descriptions add +8.7 pp without hints (raw p = 0.015), perfect linking adds +12.7 pp over C4 (p < 0.001), and voting and checks add ~0. Linking recall is again the lever.
-   - **Hints seemed to help the coder less, but that didn't replicate.** On eval it is ahead by up to +4.7 pp without hints and behind by up to −8.7 pp with them; pooled, hints gained it 7.9 pp less (95% CI −14.1 to −2.0), a post-hoc lead. Pre-registered on the 318 fresh test questions (09), the difference is +0.6 pp (−3.4 to +4.5). The same machine gives −5.8 on the 150 eval questions, so the lead was a property of those questions.
-9. **promptfoo's built-in checks are guards, and its LLM judge is a screen, not a metric** ([results §08](docs/results.md#experiment-08--promptfoos-own-features-measured-against-execution-d23)). C1 ± hints × both models, run on promptfoo's native `ollama:chat` provider and scored next to EX:
-   - **The native provider reproduces the custom one exactly where the runtime is deterministic:** 300 of 300 coder replies were identical.
-   - **qwen3.5:9b at temperature 0 and seed 42 is not deterministic on Ollama's MLX runner:** 43 of 300 replies differed from the ones cached two days earlier, and 17 differed even from a fresh call. This project's numbers are reproducible because every call is cached, not because of the seed.
-   - **`is-sql` defaults to MySQL** and rejected 6.4% of SQLite queries that execute, mostly BIRD's own `CAST(… AS REAL)` idiom. With `databaseType: Sqlite` it rejects none, and it also accepts 91% of the queries that fail to execute.
-   - **A reference-free `llm-rubric` judge (qwen3.5, never shown gold) agrees with EX at κ = 0.43.** It also overstated the coder's hint gain about twofold: +18.0 pp against +9.3 by EX (difference +8.7, CI +0.7 to +17.3). 5.5% of its verdicts were unreadable, mostly because it kept looking for the mistake the strict rubric told it to expect. No self-preference was detected. On the 318 fresh test questions (09) the overstatement is +6.6 pp (+0.6 to +12.6): the same direction, but Holm p = 0.106 over the six pre-registered tests, so it isn't established.
-10. **On the 468-question test split, on a second machine, two of the four eval leads hold** ([results §09](docs/results.md#experiment-09--the-headline-configs-on-the-468-question-test-split-on-a-second-machine-d24)). The setup: Windows, RTX 5070, Ollama on llama.cpp, a different qwen3.5 build, and hypotheses pre-registered with the 318 questions outside eval as the confirmatory set.
-    - **Supported:** the full pipeline beats C1 (+14.8 / +11.0 pp), and schema linking helps with hints (+6.0 pp, Holm p = 0.017).
-    - **Unknown:** linking without hints (+1.9), the coder's smaller hint gain (+0.6), and the judge's overstatement (+6.6).
-    - **Descriptive, 468 questions:** profiling now adds +6.8 pp over C1 without hints on qwen3.5 (+4.5 on the coder). On eval it was +2.0, not significant.
-    - **Same 150 questions on both machines:** the coder's EX stays within ±2.0 pp of the Mac's, and the new qwen3.5 build is 0.7–4.7 pp lower in 13 of 14 cells, untested.
-    - **Determinism:** on this runner even the coder's native and custom replies differ on 83 of 936, so these numbers are reproducible through the disk cache, not from the request.
+### Per-question execution
 
-### Qwen 4 NanoPlus on the same Mac
+1. **Select columns.** The linker combines both retrieval results, then generates five draft queries using full and focused schemas with different metadata. The [SQLGlot parser](src/birdeval/sqlfields.py) resolves aliases and extracts the columns and literals from each draft. If a literal appears only in columns the draft missed, the linker can request one revision.
+2. **Build the final prompt.** The linker takes the union of the referenced columns. The [schema renderer](src/birdeval/schema.py) restores primary keys and foreign keys between retained tables. If no draft yields usable columns, the pipeline falls back to the full schema.
+3. **Generate and check candidates.** C7 generates one candidate at temperature 0 and two at 0.7 with different seeds and column orders. [SQL checks](src/birdeval/sqlchecks.py) inspect the syntax tree for issues such as nullable sort keys and concatenated output fields. Each flagged candidate can receive up to three correction attempts.
+4. **Vote by execution result.** The [voter](src/birdeval/voting.py) executes each candidate with a 30-second timeout. Queries that return the same set of rows count as votes for the same answer, even if they use different joins or aliases. Ties go to the earliest candidate that executed successfully.
 
-Experiment 10 asks what happens if we keep the simplest prompt with hints (C0, schema DDL plus BIRD evidence) and change the local model and runtime together. Both deployments answered the same 150 questions on an M3 Pro with 18 GB.
+### A unanimous vote that failed
 
-| Deployment | EX (95% CI) | Valid SQL | Mean latency | P95 latency | Total tokens |
-|---|---:|---:|---:|---:|---:|
-| Qwen 3.5 9B · Ollama MLX | 76/150 · 50.7% (42.7–58.6) | 135/150 | 2.74 s | 5.26 s | 139,258 |
-| Qwen 4 35B-A3B NanoPlus · llama.cpp Metal | 91/150 · 60.7% (52.7–68.1) | 144/150 | 18.68 s | 36.84 s | 142,336 |
+[Question 1464](promptfoo/tests/eval.yaml) asks which students received funds on September 9, 2019 and how much each received. All three candidates found the same two payments. Only the way they returned the names kept them from matching the reference. These are the two `SELECT` clauses from the Mac run without hints.
 
-![Cumulative number of responses by latency. Within five seconds, Qwen 3.5 finished 141 queries and Qwen 4 finished none. Within 20 seconds, the counts were 149 and 102.](docs/figures/query-latency.gif)
+```sql
+-- C6 returned two columns
+SELECT m.first_name || ' ' || m.last_name AS full_name, i.amount
 
-The curves count all responses, including incorrect ones. Qwen 3.5 returned **141 of 150** within five seconds. The fastest Qwen 4 response took 5.07 seconds.
+-- C7 returned the three columns expected by the reference
+SELECT m.first_name, m.last_name, i.amount
+```
 
-**Qwen 4 gained 10.0 percentage points at 6.8× the mean latency.** It solved 25 questions that Qwen 3.5 missed and missed 10 that Qwen 3.5 solved. The paired bootstrap 95% CI was +2.7 to +17.3 points (exact McNemar p = 0.0167, exploratory). The largest observed gain was on challenging questions, from 14/33 to 21/33.
+The concatenation check triggered one correction per candidate. The vote was unanimous both times. The [recorded run](results/per_question.csv) went from 8 to 11 model calls and from 39.8 to 51.7 seconds. The score flipped from fail to pass even though the students and amounts stayed the same. For a user-facing application, I’d define the expected output columns before deciding whether to spend three extra calls on that rewrite.
 
-The comparison covers one prompt with hints. It leaves open how Qwen 4 performs without hints or with the full pipeline. The runtime, quantization and chat template also changed, so we cannot attribute the difference to model weights alone.
+## Where the time goes
 
-[Run details and difficulty breakdown](results/qwen4_nanoplus_eval.md) · [Per-question CSV](results/qwen4_nanoplus_eval.csv) · [Interpretation](docs/results.md#experiment-10--qwen-4-nanoplus-on-the-mac-d25)
+The original **150-question evaluation** ran on an M3 Pro MacBook with 18 GB of memory. Each row below adds one step to the row above it. A correct answer means the generated SQL returned the same set of rows as the reference query.
 
-### Cost against accuracy on Qwen 3.5
+![On the Mac without hints, Qwen 3.5 went from 36 correct answers in 2.9 seconds per question with schema alone to 62 in 50.9 seconds with the full pipeline.](docs/figures/pipeline-steps.gif)
 
-![Cost vs accuracy, Pareto frontier](docs/figures/pareto.png)
+**Schema linking took the most time.** To select relevant columns, the [linker](src/birdeval/linking.py) generated SQL against five versions of the schema. Mean time jumped from 5.4 to 40.8 seconds per question. The linker still omitted a column used by the reference query on 67 of 150 questions.
 
-Without hints, the cheap end of the frontier is C0 → C1 → T1 → T4 (3–6 s per question). T1 and T4 are C3 with one section trimmed, and on eval they sit above C3 by differences well inside the noise. T1's place there doesn't survive the test split, where it is 4.5 pp below C3. Linking is the step change in cost: 7.6× C3's time, for +4.7 pp (p = 0.21). **For a deployment on this model I'd pick C1 when cost matters most:** BIRD descriptions on the full schema, 1,910 tokens, 3.1 s, 32.7%. The test split (09) settles what the full pipeline buys over it: +12.0 pp without hints on all 468 questions, for 11× the time per question on the RTX 5070 (16× on the Mac). Rather than more calls, I'd spend effort on linking recall. Shortening the profile summaries (T1) looked like a cheap middle option on eval, but it costs 4.5 pp on the larger test split, so if profiles are used they stay long.
+I measured how much room there was to improve by giving the model the columns used in the reference SQL. This **oracle** reached 53.3% execution accuracy (95% CI 45–61%) on the same questions without hints, 14.0 points above the five-pass linker (paired 95% CI +8.0 to +20.7, Holm-adjusted McNemar p < 0.001). Only the oracle gets that information during generation.
 
-### promptfoo's own features, checked against execution (experiment 08)
+**For an interactive tool, I’d start with one call** and show the SQL for review. For batch work, I’d test the full pipeline. My next experiment would compare the five-pass linker with a single pass, measuring how often each keeps every column the query needs.
 
-C1 (BIRD descriptions, one call) as a promptfoo prompts × providers matrix on the native `ollama:chat` provider: 2 prompts × 2 models × 150 eval questions = 600 outputs. Every built-in check is scored against EX and against whether the SQL executes.
+<details>
+<summary>See all six steps with and without hints, token counts and paired tests</summary>
 
-| Cell | EX | Executes | LLM judge passes | Judge − EX |
-|---|---|---|---|---|
-| C1 · qwen3.5:9b | 30.7 | 93.3 | 30.0 | −0.7 |
-| C1 + hints · qwen3.5:9b | 50.0 | 92.0 | 54.7 | +4.7 |
-| C1 · qwen2.5-coder:7b | 37.3 | 92.0 | 37.3 | 0.0 |
-| C1 + hints · qwen2.5-coder:7b | 46.7 | 86.0 | 55.3 | +8.7 |
+BIRD hints are extra clues supplied with each question, such as a formula or a stored value. The cost columns show means per question without hints. Tokens and timings include all model calls, and voting time includes candidate execution. Accuracy intervals are Wilson 95% intervals.
 
-*% of 150 questions per cell. The judge is `llm-rubric` on local qwen3.5:9b. It sees the question, the hint, the schema and the SQL, never gold.*
+| Step | Without hints | With hints | Input / output tokens | Time |
+|---|---:|---:|---:|---:|
+| C0 · Table definitions | 24.0% (18–31) | 50.7% (43–59) | 824 / 70 | 2.9 s |
+| C1 · Column descriptions | 32.7% (26–41) | 51.3% (43–59) | 1,910 / 62 | 3.1 s |
+| C3 · Generated profiles | 34.7% (28–43) | 53.3% (45–61) | 8,112 / 63 | 5.4 s |
+| C4 · Schema linking | 39.3% (32–47) | 56.7% (49–64) | 18,387 / 438 | 40.8 s |
+| C6 · Vote on three query results | 40.0% (33–48) | 58.7% (51–66) | 20,252 / 563 | 49.7 s |
+| C7 · Check and correct SQL before voting | 41.3% (34–49) | 59.3% (51–67) | 20,523 / 583 | 50.9 s |
 
-| Feature | Measured against execution | Verdict |
-|---|---|---|
-| Native `ollama:chat` provider, Python prompt functions | Same SQL as the custom provider: coder 300/300; qwen3.5 257/300, a property of its MLX runner, not of the provider | A drop-in for single-call configs |
-| promptfoo's response cache | Generation runs one model at a time; the full pass replays it 100% from cache, so only the judge calls Ollama | What made 2 models + a judge fit in 18 GB |
-| `is-sql`, default dialect (MySQL) | Rejects 35 of 545 queries that execute (6.4%); 32 of them use `CAST(… AS REAL)` | Always set `databaseType` |
-| `is-sql`, `databaseType: Sqlite` | 0 false rejects, but passes 50 of the 55 queries that fail to execute and 98.6% of wrong answers | A syntax guard, not a quality signal |
-| `javascript`: one SELECT/WITH statement | Passed 600/600 | Free insurance; never fired |
-| `llm-rubric` judge (reference-free) | κ = 0.43 (0.33–0.53); passes 70.0% of correct answers, fails 73.7% of wrong ones; 33 unreadable verdicts | A screen, not a metric: it doubled the coder's hint gain (+18.0 pp vs +9.3 by EX; difference +8.7, CI +0.7 to +17.3) |
-| `PROMPTFOO_PASS_RATE_THRESHOLD` | `make gate`: exits 0 at 20%, non-zero at 30% (C1 on the coder, dev baseline 26.7%) | A working regression gate, on the deterministic runner |
+On these 150 questions without hints, C7 gained 17.3 points over C0 (Holm-adjusted McNemar p = 0.001). Its 8.7-point gain over C1 was inconclusive (adjusted p = 0.351). That uncertainty motivated the larger test at the top of this page.
 
-The judge cost more than what it graded: about 2,300 prompt and 420 completion tokens per verdict, against about 1,900 and 62 per generated query, and 3.3 h of judging against 41 min of generation. No self-preference was detected (−2.3 pp, CI −9.0 to +4.7). Full analysis in [results §08](docs/results.md#experiment-08--promptfoos-own-features-measured-against-execution-d23); tradeoffs in D23.
+C2 tested generated profiles alone. C5 tested few-shot examples. Both branch off the main sequence. The [full results](docs/results.md) also cover prompt trimming and the Qwen 2.5 Coder 7B rerun.
 
-## How the evaluation is built
+[Static accuracy chart](docs/figures/ladder.png) · [Cost vs. accuracy](docs/figures/pareto.png) · [Per-question data](results/per_question.csv)
 
-The full design is in [docs/eval-design.md](docs/eval-design.md), and every tradeoff is logged in [docs/decisions.md](docs/decisions.md).
+</details>
 
-- **Data.** BIRD MiniDev (SQLite), 498 unique questions over 11 databases, split once with seed 42, stratified by database and difficulty. The splits are 30 questions for development and 150 frozen for evaluation. The test split is all 468 non-dev questions (a superset of eval), reserved for headline runs: the T1 check (06) and the replication (09), whose verdicts use the 318 questions outside eval. Prompts were only ever iterated on the dev 30.
-- **Metric.** BIRD's official execution accuracy: set equality of result rows. It was validated line by line against `calculate_ex`, and gold vs gold scores 100%.
-- **Statistics.** Every config answers the same questions, so every comparison is **paired**: an exact McNemar test plus a paired bootstrap CI. When several tests are reported together they are Holm-corrected.
-- **One change at a time.** Each pipeline ablation differs from its parent by one flag of a single `PipelineConfig`, which promptfoo passes to one custom Python provider. A custom Python assertion scores EX.
-- **promptfoo-native (08).** The single-call C1 config also runs on promptfoo's `ollama:chat` provider as a prompts × providers matrix, with built-in assertions, a local `llm-rubric` judge and an exit-code gate (`PROMPTFOO_PASS_RATE_THRESHOLD`). Each feature is scored against EX rather than trusted (D23).
-- **CI.** GitHub Actions runs the tests that need no data, `promptfoo validate` on every config, and a check that `results/summary.md` rebuilds byte-identical from the committed CSVs. Model runs stay local.
-- **Determinism.** Temperature 0, seed 42, thinking off. Voting candidates sample with fixed seeds. Each custom Ollama call is cached on disk, keyed by its exact request, so reruns are free and identical, and timings are the original call's. The cache matters: on Ollama's MLX runner, a fresh qwen3.5 call doesn't reproduce about 1 in 7 old replies despite the fixed seed (D23). On the 5070's llama.cpp runner (Ollama 0.40.17), replies also depend on server state, for both models (D24). A hash-seed nondeterminism bug was found by that cache and fixed (D17).
-- **No leakage.** Gold SQL never reaches a prompt except in the labelled oracle config. SQL-check detectors were calibrated on query-log gold SQL, never on eval.
-- **Provenance.** `qwen3.5:9b`, digest `d63f830f28d5` (9.7B, nvfp4, MLX runner). Ollama 0.40.16, promptfoo 0.125.1, Node 22.23. All 10,234 qwen3.5 calls came from that one model build. The rerun's 4,209 calls came from `qwen2.5-coder:7b`, digest `dae161e27b0e` (7.6B, Q4_K_M, llama.cpp runner). Experiment 08's 600 generations and 600 judge verdicts used the same two builds, through promptfoo's cache. Experiment 09 ran on Windows (RTX 5070, Ollama 0.40.17, promptfoo 0.125.1, Node 22.23): 22,000 new calls from `qwen3.5:9b` digest `56671c2ab938` (9.0B, Q4_K_M, llama.cpp; Modelfile defaults `presence_penalty 1.5`, `top_k 20`, `top_p 0.95` kept) and the same coder digest, plus 1,872 generations and 1,872 judge verdicts.
+## What the score missed
 
-## Reproduce
+**149 of 150 queries ran. Only 62 matched the reference results.** In the Mac run without hints, the full pipeline returned the right number of rows with the wrong values in 55 of its 88 failures.
 
-Requirements: macOS or Linux (Windows for 09, see D24), [uv](https://docs.astral.sh/uv/), Node ≥ 22.22, [Ollama](https://ollama.com) ≥ 0.40, about 16 GB free (13 GB of models, 2.5 GB of data).
+Two cases from the [failure analysis](docs/error_analysis.md#the-cases) show why I kept the SQL and results available for inspection.
 
-Install dependencies and pull the models:
+| Task | What happened |
+|---|---|
+| **Schools · Question 24** Filter schools by free meal eligibility and a test score threshold. | The model used `NumGE1500 IS NOT NULL`. That includes schools where zero students scored at least 1500. The filter needed `NumGE1500 > 0`. |
+| **Formula 1 · Question 879** Find the nationality of the driver with the fastest lap speed. | The reference sorted speeds as text and chose `91.610` (Italian). The model sorted numerically and found `257.320` (Brazilian). The benchmark marked the model wrong. |
+
+I kept the reference unchanged for every run and documented the discrepancy. I also [checked promptfoo’s graders against execution](results/summary.md#promptfoo-native-evaluation-08-d23) on 600 outputs. Its SQLite syntax check accepted 50 of 55 queries that failed to run. A local LLM judge agreed with execution at Cohen’s κ = 0.43 (95% CI 0.33–0.53).
+
+## How the evaluation works
+
+| Component | Implementation |
+|---|---|
+| [Experiment configs](promptfoo/configs/) | A [Python provider](promptfoo/providers/pipeline.py) maps each configuration to flags on one pipeline. Each ablation changes one technique. |
+| [SQLite scoring](promptfoo/asserts/ex_match.py) | Run generated SQL read-only and compare result sets. Only the labelled oracle uses columns from the reference SQL to estimate an upper bound. |
+| [Run orchestration](scripts/run_ablation.py) | Run one configuration at a time, then replay cached responses together in promptfoo. Preserve original timings and token counts. |
+| [Statistical analysis](analysis/summary.py) | Pair answers by question ID, bootstrap the differences and apply Holm corrections to families of tests. |
+| [GitHub Actions](.github/workflows/ci.yml) | Run data-free tests, validate promptfoo configs and rebuild the published summary from CSVs. Model inference stays local. |
+
+I used [fixed splits](data/subset_ids.json) across 11 databases. Of 498 unique questions, 30 were for prompt development and 150 for evaluation. The 468-question test split includes those 150, so I used the other **318** to test the hypotheses chosen on evaluation. The Mac and RTX 5070 used different model builds. I kept their results separate.
+
+### Isolating one change
+
+[Experiment 05](promptfoo/configs/05_checks.yaml) uses the same provider for C6 and C7. Adding `checks: true` isolates the cost and effect of SQL correction while holding retrieval, sampling and voting fixed.
+
+```yaml
+- id: file://../providers/pipeline.py
+  label: C6-vote
+  config: { metadata: fused, hints: false, linking: llm, votes: 3, vote_temperature: 0.7 }
+- id: file://../providers/pipeline.py
+  label: C7
+  config: { metadata: fused, hints: false, linking: llm, votes: 3, vote_temperature: 0.7, checks: true }
+```
+
+The [execution assertion](src/birdeval/sqlexec.py) compares `set(predicted_rows) == set(reference_rows)`. Row order and duplicate rows disappear, while column order and the number of fields still matter. I pair scores by `question_id` and use exact McNemar tests on the questions where only one configuration succeeded. For the headline result, those are the 61 fixes and 14 regressions. I resample question IDs 10,000 times to estimate the paired confidence interval.
+
+### Keeping latency measurements comparable
+
+The runner processes one configuration at a time, grouping questions by database so Ollama can reuse the shared schema prefix. The [client](src/birdeval/llm.py) hashes the full request and caches the response, token counts and original timing. A second pass brings all configurations into one promptfoo report. A cache miss during that pass raises an error.
+
+This mattered even at temperature 0 and seed 42. In the [native provider check](results/summary.md#promptfoo-native-evaluation-08-d23), 43 of 300 Qwen 3.5 replies on the Mac differed from the cached outputs. The cache lets me reproduce the original scores and timings. Measuring run-to-run variation requires fresh generations.
+
+### When a shorter prompt costs accuracy
+
+Shortening the profile summaries cut mean input tokens by **44%** on the Mac. On 150 questions without hints, the estimated change was +0.7 points (paired 95% CI −6.0 to +7.3, Holm-adjusted McNemar p = 1.000). The interval still allowed a loss larger than the five-point limit I had set in advance.
+
+On [all 468 test questions](results/summary.md#t1-on-the-468-question-test-split), the shorter prompt fixed 22 answers and broke 43. Mean latency fell from 4.3 to 3.6 seconds, but accuracy fell by **4.5 points** (paired 95% CI −7.7 to −1.1, Holm-adjusted McNemar p = 0.025). I’d keep the long summaries when using profiles.
+
+[Evaluation design](docs/eval-design.md) · [Engineering decisions](docs/decisions.md) · [Test suite](tests/) · [Lessons learned](tasks/lessons.md)
+
+## Qwen 4 NanoPlus on the same Mac
+
+In a separate experiment I kept the prompt to table definitions and BIRD hints. I changed the model, runtime, quantization and chat template together. The result applies to these two deployments and this prompt.
+
+![Of 150 questions, both deployments answered 66 correctly, only Qwen 4 answered 25 correctly, only Qwen 3.5 answered 10 correctly and both missed 49.](docs/figures/paired-answers.gif)
+
+| Deployment | Execution accuracy (95% CI) | Mean time | P95 time |
+|---|---:|---:|---:|
+| Qwen 3.5 9B · Ollama MLX | 50.7% (42.7–58.6) | 2.74 s | 5.26 s |
+| Qwen 4 35B-A3B NanoPlus · llama.cpp Metal | 60.7% (52.7–68.1) | 18.68 s | 36.84 s |
+
+Qwen 4 solved 25 questions that Qwen 3.5 missed and missed 10 that Qwen 3.5 solved. That’s **+10.0 percentage points at 6.8× the mean latency** (paired 95% CI +2.7 to +17.3 points, exploratory McNemar p = 0.0167).
+
+<details>
+<summary>Watch how many responses arrived within five seconds</summary>
+
+![Cumulative responses by time. At five seconds Qwen 3.5 had returned 141 responses and Qwen 4 had returned none.](docs/figures/query-latency.gif)
+
+The curves include incorrect answers. Qwen 3.5 returned 141 of 150 responses within five seconds. The fastest Qwen 4 response took 5.07 seconds.
+
+</details>
+
+[Run settings, token counts and difficulty breakdown](results/qwen4_nanoplus_eval.md) · [Per-question data](results/qwen4_nanoplus_eval.csv)
+
+## Reproduce the results
+
+Run these commands from the repository root with [uv](https://docs.astral.sh/uv/) and Make. They rebuild the summary and four animations without downloading models or databases. The [animation script](analysis/readme_gifs.py) combines the recorded CSV metrics with a walkthrough of question 1464 from the original trace.
+
+```bash
+uv sync --frozen
+make summary
+uv run python analysis/readme_gifs.py
+```
+
+<details>
+<summary>Run a small comparison locally, then inspect the generated SQL</summary>
+
+On macOS or Linux, start [Ollama](https://ollama.com/) 0.40 or later and use Node.js 22.22 or later. Allow about 16 GB for the models and data. This example compares table definitions alone with column descriptions on the 30 development questions.
 
 ```bash
 make setup
-```
-
-Download MiniDev (801 MB) and cache the gold results:
-
-```bash
 make data
+uv run python scripts/run_ablation.py promptfoo/configs/01_metadata.yaml --split dev --providers '^(C0-ddl|C1-bird)$'
+make view
 ```
 
-Profile the databases, write the LLM column summaries and build the indexes (about 70 min):
+</details>
+
+<details>
+<summary>Run the full experiments and regression gate</summary>
+
+After setup and data download, generate profiles and indexes, build the example pools, then run the Mac experiments. These steps take many hours.
 
 ```bash
 make metadata
-```
-
-Build the few-shot pools (about 1.5 h of LLM time):
-
-```bash
 make fewshot
-```
-
-Run each experiment on the eval split (about 11 h in total on an M3 Pro), then rebuild the summary and figures:
-
-```bash
 make run-01 run-02 run-03 run-04 run-05 run-06 SPLIT=eval
-```
-
-The T1 check on the 468-question test split (about 80 min):
-
-```bash
 uv run python scripts/run_ablation.py promptfoo/configs/06_trimming.yaml --split test --providers '^(C3-fused|T1-short-profile)(\+hints)?$'
+make run-07 run-08 SPLIT=eval
+make gate
 ```
 
-The qwen2.5-coder:7b rerun of the headline configs (about 5 h of model time):
+`make gate` fails if the coder model’s C1 development accuracy falls below 20%. Running `make csv` after these experiments replaces the local Mac result CSVs with your exports. Fresh generations can differ even with temperature zero and seed 42.
+
+For the [RTX 5070 replication](https://github.com/ManishNamburi/bird-text2sql-ablations/blob/main/promptfoo/configs/09_replication.yaml), reuse the Mac’s derived metadata and pin the Ollama version. The commands below use Bash syntax.
 
 ```bash
-make run-07 SPLIT=eval
-```
-
-Experiment 08, promptfoo's native provider, built-in assertions and LLM judge (about 4 h, most of it the judge):
-
-```bash
-make run-08 SPLIT=eval
-```
-
-Experiment 09, the 28 headline configs on the 468-question test split, then the judge cells. It took about 6.4 h of warm-ups plus about 5.5 h for the judge on an RTX 5070. On Windows, run without `make`, and pin the Ollama version the run started on:
-
-```bash
-BIRDEVAL_OLLAMA_VERSION=0.40.17 uv run python scripts/run_ablation.py promptfoo/configs/09_replication.yaml --split test
-BIRDEVAL_OLLAMA_VERSION=0.40.17 uv run python scripts/run_native.py --split test --experiment 09_judge
+export BIRDEVAL_OLLAMA_VERSION=0.40.17
+uv run python scripts/run_ablation.py promptfoo/configs/09_replication.yaml --split test
+uv run python scripts/run_native.py --split test --experiment 09_judge
 uv run python analysis/export_csv.py --only 09_replication
 uv run python analysis/export_native.py --experiment 09_judge --split test
 ```
 
-If the combined pass has to be redone after the warm-ups, `--replay` (optionally `--jobs 1`) replays it from the cache without calling the model.
+The Qwen 4 run used LM Studio’s llama.cpp libraries. [Experiment 10](results/qwen4_nanoplus_eval.md) documents the model shards, hardware settings and scoring procedure.
 
-The regression gate: exits non-zero if C1's dev EX on the coder drops below `GATE` % (default 20; baseline 26.7):
-
-```bash
-make gate
-```
-
-```bash
-make summary
-```
-
-`make summary` only needs the committed [results/per_question.csv](results/per_question.csv) (one row per config and question), [results/per_question_test.csv](results/per_question_test.csv) (the T1 test-split run), [results/per_question_native.csv](results/per_question_native.csv) (experiment 08), [results/per_question_5070.csv](results/per_question_5070.csv) and [results/per_question_native_5070.csv](results/per_question_native_5070.csv) (experiment 09), and [results/qwen4_nanoplus_eval.csv](results/qwen4_nanoplus_eval.csv) (experiment 10). This rebuilds the paired comparison without model weights or databases.
-
-Experiment 10 used a separate local llama.cpp runner and replayed its outputs through the same promptfoo execution assertion. The repository includes the measurements and analysis, but does not include the generation runner. See [D25](docs/decisions.md#d25--comparing-local-deployments) for the settings.
-
-Rebuild the README animations from the recorded results with `uv run python analysis/readme_gifs.py`. This runs offline and requires no model.
-
-`make view` opens promptfoo's web viewer on the local runs, showing each test's actual prompt, SQL, score and latency.
-
-## Repository layout
-
-```
-src/birdeval/      the pipeline: schema rendering, profiling, linking, few-shot, voting, SQL checks, EX scoring
-promptfoo/         provider (one PipelineConfig per config), EX assertion, prompt functions, one YAML per experiment, test sets
-scripts/           data prep and the two-pass runner (warm-up at -j 1, then a cache-only combined pass)
-analysis/          paired tests, per-question export, summary + figures, error analysis
-results/           per-run tables, per_question.csv, summary.md (raw promptfoo JSON stays local)
-docs/              results, eval design, decisions log (D1–D25), error analysis, paper summary, figures
-tests/             104 pytest tests: evaluator, schema renderer, linking, few-shot leakage, voting, checks, trims, judge leakage, repeat-limit abort
-.github/workflows/ CI: data-free tests, promptfoo validate, summary rebuild check
-tasks/             the plan and the lessons log kept during the project
-```
-
-## Limitations
-
-- **Sample size.** At n = 150, a single accuracy has a ±8 pp CI. Paired tests detect differences of roughly 5 pp and up. "Not significant" here means "smaller than that, if real".
-- **Model coverage and repeatability.** Run-to-run variance across seeds isn't measured, and a fresh qwen3.5 rerun isn't bit-identical even with the same seed (D23): the reported numbers are one recorded run. The `qwen2.5-coder:7b` rerun reuses qwen3.5's profile summaries. The 468-question test split has been run for C3 vs T1, where it reversed the eval reading, and for the headline configs on both models (09). That run was on a second machine with a different qwen3.5 build, so its numbers stand on their own and aren't pooled with the Mac's.
-- **The 09 machine was unstable under heavy CPU load.** Its GPU dropped off the bus and its CPU logged a fatal machine-check error, both during cache-only passes after all model calls had finished. No recorded reply was affected (D24), but the hardware cause wasn't diagnosed.
-- **The summarizer is the same 9B model.** An audit found 20% of its profile summaries wrong (D14). A stronger summarizer, as in the paper, could widen the profiling gain.
-- **Few-shot pools differ from the paper.** The "query log" pool is BIRD dev questions on the same databases. BIRD has no real query logs.
-- **BIRD gold SQL has errors.** 3 of 20 sampled failures are gold-side. All configs share the same gold, so comparisons stay fair, but absolute numbers are bounded by it.
-
-## What I learned about evals
-
-From [tasks/lessons.md](tasks/lessons.md), which I kept as the project ran:
-
-- **A frozen eval split earns its keep.** Twice, a change that looked like +7 to +13 pp on the 30 dev questions came out at 0 on the 150 eval questions. A winner picked on a small slice is a hypothesis, not a result.
-- **Framing matters more than content.** The same eight few-shot examples were worth 0 or −17 pp depending on one hand-off sentence.
-- **Cache misses on an unchanged pipeline mean nondeterminism.** A set iteration order that depended on `PYTHONHASHSEED` was changing prompts between processes.
-- **Execute both queries before blaming the evaluator, and before blaming the gold SQL.** A "logically identical" pair I suspected of an evaluator bug turned out to be an alias bug in the model's SQL. Two suspected gold bugs were confirmed only by running queries.
-- **Correct for multiple tests.** A lone p = 0.03 out of four comparisons isn't a finding.
-- **Size a non-inferiority margin against the CI you'll actually get.** I pre-registered "safe to trim = loss under 5 pp", but at n = 150 the paired CIs are ±5–7 pp wide, so a trim with no true effect fails about half the time or more. I reported the verdicts as registered: one trim hurts, and the other three are "inconclusive" rather than "safe".
-- **A point estimate of ~0 is not "no loss".** Short summaries scored +0.7 pp on the 150 eval questions, and I called them the next candidate. On 468 questions they cost −4.5 pp (Holm p = 0.025). An inconclusive result is a reason to run more questions, not a lean toward "safe".
-- **Compare models in more than one condition.** The coder was ahead of qwen3.5 without hints and behind it with hints in 6 of 7 configs. A comparison run in only one setting would have pointed to either model as the better one.
-- **A fixed seed isn't determinism; check the runtime.** I assumed temperature 0 and seed 42 made reruns identical. On Ollama's MLX runner they didn't, about 1 reply in 7. My numbers are reproducible only because every call was cached, and I found out only by comparing two providers.
-- **Measure a built-in check before trusting it.** `is-sql` silently defaults to MySQL and flagged 6.4% of valid SQLite. An LLM judge with κ = 0.43 looked fine per cell, but it doubled one A/B effect, the kind of decision an eval exists to make.
-- **Confirm a lead on questions it wasn't found on.** "Hints help the coder less" was −7.9 pp on eval. Pre-registered on 318 fresh questions, it was +0.6, while the same machine still gave −5.8 on the eval questions. The leads that held (the full pipeline, linking with hints) got larger on fresh questions.
-- **A replay is only as cached as its least-cached input.** The combined pass replays every LLM call from disk but recomputes the linking embeddings. When the GPU fell back to the CPU, slightly different embeddings changed 30 prompts. A cache-only pass should cache everything a prompt depends on.
-- **Quote numbers from the source, never from memory.** I misquoted the paper's Table 2 once and caught it only by re-reading the PDF.
+</details>
 
 ## License and data
 
-The code is MIT ([LICENSE](LICENSE)); the MIT license covers this project's own code and docs only. BIRD MiniDev is © its authors under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). The files here that carry BIRD questions and hints (`promptfoo/tests/*.yaml`) stay under that license. The databases, the paper PDF and model outputs aren't redistributed. `make data` downloads MiniDev from BIRD's official mirror.
+[MIT](LICENSE) covers the project code and documentation. BIRD MiniDev and the questions and hints in [promptfoo/tests](promptfoo/tests/) remain under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). `make data` downloads MiniDev from BIRD’s mirror. This repository excludes the databases, paper PDF and raw model outputs.
 
-## Citations
+<details>
+<summary>Paper and benchmark citations</summary>
 
 ```bibtex
 @article{shkapenyuk2025automatic,
@@ -277,3 +242,5 @@ The code is MIT ([LICENSE](LICENSE)); the MIT license covers this project's own 
   year    = {2024}
 }
 ```
+
+</details>
