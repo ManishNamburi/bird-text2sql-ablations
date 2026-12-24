@@ -1,5 +1,9 @@
 # Automatic metadata for text-to-SQL, ablated on a local 9B model
 
+![On 150 BIRD questions with schema and hints, both deployments answered 66 correctly. Only Qwen 4 answered 25 correctly, only Qwen 3.5 answered 10 correctly, and both missed 49.](docs/figures/paired-answers.gif)
+
+On the same M3 Pro, **[Qwen 4 NanoPlus](#qwen-4-nanoplus-on-the-same-mac)** answered 91 of 150 questions correctly with schema and hints, up from 76 for Qwen 3.5. Mean response time rose from **2.74 to 18.68 seconds**. Both the model and runtime changed.
+
 AT&T's paper [*Automatic Metadata Extraction for Text-to-SQL*](https://arxiv.org/abs/2505.19988) (Shkapenyuk, Srivastava, Johnson, Ghane, 2025) reached #1 on the BIRD leaderboard with GPT-4o. Its pipeline:
 - describes every column automatically, from database profiling;
 - narrows the schema with a schema-linking step that writes SQL to find the relevant columns;
@@ -16,13 +20,13 @@ The headline configs are then repeated on **`qwen2.5-coder:7b`** to see whether 
 
 The primary metric is execution accuracy (EX) on 150 BIRD MiniDev questions. Sections using the 468-question test split are marked separately.
 
-**[Qwen 4 NanoPlus on the same Mac](#qwen-4-nanoplus-on-the-same-mac)** solved 15 more questions than Qwen 3.5 with schema DDL and hints. Mean latency rose from 2.74 to 18.68 seconds per question.
-
-![Each step of the pipeline](docs/figures/ladder.png)
-
 ## Results
 
 ### Qwen 3.5 9B pipeline ablations
+
+![Without hints, the Qwen 3.5 pipeline went from 36 to 62 correct answers out of 150. Mean time rose from 2.9 to 50.9 seconds per question.](docs/figures/pipeline-steps.gif)
+
+The totals hide how often individual answers changed. Adding column profiles (C3) fixed 20 errors from C1, but 17 previously correct answers became wrong. The net gain was three. [See the static chart with and without hints](docs/figures/ladder.png).
 
 | Step | What changes | EX, no hints | EX, with hints | Prompt tokens/q | s/q | Paper (GPT-4o), no hints / hints |
 |---|---|---|---|---|---|---|
@@ -73,6 +77,10 @@ Experiment 10 asks what happens if we keep the simplest prompt with hints (C0, s
 |---|---:|---:|---:|---:|---:|
 | Qwen 3.5 9B · Ollama MLX | 76/150 · 50.7% (42.7–58.6) | 135/150 | 2.74 s | 5.26 s | 139,258 |
 | Qwen 4 35B-A3B NanoPlus · llama.cpp Metal | 91/150 · 60.7% (52.7–68.1) | 144/150 | 18.68 s | 36.84 s | 142,336 |
+
+![Cumulative number of responses by latency. Within five seconds, Qwen 3.5 finished 141 queries and Qwen 4 finished none. Within 20 seconds, the counts were 149 and 102.](docs/figures/query-latency.gif)
+
+The curves count all responses, including incorrect ones. Qwen 3.5 returned **141 of 150** within five seconds. The fastest Qwen 4 response took 5.07 seconds.
 
 **Qwen 4 gained 10.0 percentage points at 6.8× the mean latency.** It solved 25 questions that Qwen 3.5 missed and missed 10 that Qwen 3.5 solved. The paired bootstrap 95% CI was +2.7 to +17.3 points (exact McNemar p = 0.0167, exploratory). The largest observed gain was on challenging questions, from 14/33 to 21/33.
 
@@ -201,6 +209,8 @@ make summary
 `make summary` only needs the committed [results/per_question.csv](results/per_question.csv) (one row per config and question), [results/per_question_test.csv](results/per_question_test.csv) (the T1 test-split run), [results/per_question_native.csv](results/per_question_native.csv) (experiment 08), [results/per_question_5070.csv](results/per_question_5070.csv) and [results/per_question_native_5070.csv](results/per_question_native_5070.csv) (experiment 09), and [results/qwen4_nanoplus_eval.csv](results/qwen4_nanoplus_eval.csv) (experiment 10). This rebuilds the paired comparison without model weights or databases.
 
 Experiment 10 used a separate local llama.cpp runner and replayed its outputs through the same promptfoo execution assertion. The repository includes the measurements and analysis, but does not include the generation runner. See [D25](docs/decisions.md#d25--comparing-local-deployments) for the settings.
+
+Rebuild the README animations from the recorded results with `uv run python analysis/readme_gifs.py`. This runs offline and requires no model.
 
 `make view` opens promptfoo's web viewer on the local runs, showing each test's actual prompt, SQL, score and latency.
 
